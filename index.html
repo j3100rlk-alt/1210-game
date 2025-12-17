@@ -1,0 +1,415 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>疾走回避ゲーム</title>
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            height: 100vh;
+            background-color: #000;
+            overflow: hidden;
+        }
+        canvas {
+            display: block;
+            background-color: #000;
+            touch-action: none; /* スマホでのスクロールを無効化 */
+        }
+    </style>
+</head>
+<body>
+    <canvas id="gameCanvas"></canvas>
+
+    <script>
+        // --- 初期設定 ---
+        const canvas = document.getElementById('gameCanvas');
+        const ctx = canvas.getContext('2d');
+
+        canvas.width = window.innerWidth;
+        canvas.height = window.innerHeight;
+        
+        // --- グローバル変数 ---
+        let player;
+        let obstacles = [];
+        let particles = [];
+        let backgroundLines = [];
+        
+        let score = 0;
+        let startTime;
+        let gameState = 'waiting'; // 'waiting', 'playing', 'over'
+        
+        // 難易度設定
+        let baseObstacleSpeed = 5;
+        let obstacleSpeed = 5;
+        let spawnRate = 150;
+        let lastSpawnTime = 0;
+
+        // 操作入力状態
+        const input = {
+            left: false,
+            right: false,
+            up: false,
+            down: false
+        };
+
+        // 演出用変数
+        let screenShake = { intensity: 0, duration: 0 };
+        let gameBrightness = 0;
+
+        // --- クラス定義 ---
+
+        // 自機クラス
+        class Player {
+            constructor(x, y, width, height, color) {
+                this.x = x;
+                this.y = y;
+                this.width = width;
+                this.height = height;
+                this.color = color;
+                this.speed = 8; // 少し調整
+                this.trail = [];
+                this.trailLength = 15;
+            }
+
+            draw() {
+                ctx.save();
+                this.trail.forEach((p, index) => {
+                    const opacity = (index / this.trailLength) * 0.5;
+                    ctx.fillStyle = `rgba(0, 255, 255, ${opacity})`;
+                    ctx.beginPath();
+                    ctx.arc(p.x, p.y, this.width / 2 * (index / this.trailLength), 0, Math.PI * 2);
+                    ctx.fill();
+                });
+                ctx.restore();
+                
+                ctx.fillStyle = this.color;
+                ctx.shadowColor = 'cyan';
+                ctx.shadowBlur = 20;
+                ctx.fillRect(this.x, this.y, this.width, this.height);
+                ctx.shadowBlur = 0;
+            }
+
+            update() {
+                // 上下左右の移動を追加
+                if (input.left && this.x > 0) this.x -= this.speed;
+                if (input.right && this.x < canvas.width - this.width) this.x += this.speed;
+                if (input.up && this.y > 0) this.y -= this.speed;
+                if (input.down && this.y < canvas.height - this.height) this.y += this.speed;
+                
+                // 演出: 移動中なら残像用の軌跡を追加
+                if (input.left || input.right || input.up || input.down) {
+                    this.trail.push({ x: this.x + this.width / 2, y: this.y + this.height / 2 });
+                    if (this.trail.length > this.trailLength) {
+                        this.trail.shift();
+                    }
+                }
+            }
+        }
+        
+        // (Obstacle, Particle, BackgroundLine クラスは変更なし)
+        class Obstacle {
+            constructor(x, y, width, height, speed, color) {
+                this.x = x;
+                this.y = y;
+                this.width = width;
+                this.height = height;
+                this.speed = speed;
+                this.color = color;
+                this.trail = [];
+                this.trailLength = 10;
+            }
+            draw() {
+                ctx.save();
+                const grad = ctx.createLinearGradient(this.x, this.y, this.x, this.y - 100);
+                grad.addColorStop(0, this.color);
+                grad.addColorStop(1, 'rgba(255, 0, 150, 0)');
+                ctx.fillStyle = grad;
+                ctx.fillRect(this.x, this.y - 100, this.width, 100);
+                ctx.restore();
+                ctx.fillStyle = this.color;
+                ctx.fillRect(this.x, this.y, this.width, this.height);
+            }
+            update() { this.y += this.speed; }
+        }
+
+        class Particle {
+            constructor(x, y, radius, color, velocity) {
+                this.x = x; this.y = y; this.radius = radius; this.color = color;
+                this.velocity = velocity; this.alpha = 1;
+            }
+            draw() {
+                ctx.save(); ctx.globalAlpha = this.alpha; ctx.beginPath();
+                ctx.arc(this.x, this.y, this.radius, 0, Math.PI * 2, false);
+                ctx.fillStyle = this.color; ctx.fill(); ctx.restore();
+            }
+            update() {
+                this.x += this.velocity.x; this.y += this.velocity.y;
+                this.alpha -= 0.02;
+            }
+        }
+        
+        class BackgroundLine {
+            constructor() {
+                this.y = Math.random() * canvas.height;
+                this.speed = Math.random() * 5 + 5;
+                this.height = Math.random() * 2 + 1;
+                this.opacity = Math.random() * 0.5 + 0.2;
+            }
+            draw() {
+                ctx.fillStyle = `rgba(150, 150, 255, ${this.opacity})`;
+                ctx.fillRect(0, this.y, canvas.width, this.height);
+            }
+            update() {
+                this.y += this.speed;
+                if (this.y > canvas.height) { this.y = 0; this.speed = Math.random() * 5 + 5; }
+            }
+        }
+
+        // --- 演出用関数 ---
+        function applyScreenShake() {
+            if (screenShake.duration > 0) {
+                const dx = (Math.random() - 0.5) * screenShake.intensity;
+                const dy = (Math.random() - 0.5) * screenShake.intensity;
+                ctx.translate(dx, dy);
+                screenShake.duration--;
+            }
+        }
+
+        // --- ゲーム管理関数 ---
+
+        function startGame() {
+            player = new Player(canvas.width / 2 - 15, canvas.height / 2, 30, 30, 'cyan');
+            obstacles = [];
+            particles = [];
+            score = 0;
+            startTime = Date.now();
+            obstacleSpeed = baseObstacleSpeed;
+            spawnRate = 150;
+            gameBrightness = 0;
+            screenShake = { intensity: 0, duration: 0 };
+            lastSpawnTime = 0;
+            gameState = 'playing';
+        }
+
+        function init() {
+            for (let i = 0; i < 50; i++) {
+                backgroundLines.push(new BackgroundLine());
+            }
+            gameLoop();
+        }
+
+        function spawnObstacle() {
+            const width = Math.random() * 30 + 10;
+            const height = Math.random() * 30 + 10;
+            const x = Math.random() * (canvas.width - width);
+            const speed = obstacleSpeed + Math.random() * 3;
+            const color = `hsl(${Math.random() * 60 + 280}, 100%, 70%)`;
+            obstacles.push(new Obstacle(x, -height, width, height, speed, color));
+        }
+
+        function handleObstacles(currentTime) {
+            if (currentTime - lastSpawnTime > spawnRate) {
+                lastSpawnTime = currentTime;
+                spawnObstacle();
+            }
+            for (let i = obstacles.length - 1; i >= 0; i--) {
+                const obs = obstacles[i];
+                obs.update();
+                obs.draw();
+                if (obs.y > canvas.height) obstacles.splice(i, 1);
+            }
+        }
+
+        function checkCollisions() {
+            for (const obs of obstacles) {
+                if (
+                    player.x < obs.x + obs.width &&
+                    player.x + player.width > obs.x &&
+                    player.y < obs.y + obs.height &&
+                    player.y + player.height > obs.y
+                ) {
+                    gameOver();
+                    break;
+                }
+            }
+        }
+        
+        function updateDifficulty() {
+            const elapsedTime = (Date.now() - startTime) / 1000;
+            obstacleSpeed = baseObstacleSpeed + elapsedTime * 0.2;
+            spawnRate = Math.max(30, 150 - elapsedTime * 2);
+            gameBrightness = Math.min(0.2, elapsedTime / 300);
+        }
+
+        function gameOver() {
+            if (gameState !== 'playing') return;
+            gameState = 'over';
+            
+            ctx.fillStyle = 'rgba(255, 255, 255, 0.8)';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+            screenShake = { intensity: 30, duration: 20 };
+
+            for (let i = 0; i < 50; i++) {
+                const radius = Math.random() * 3 + 1;
+                const velocity = {
+                    x: (Math.random() - 0.5) * (Math.random() * 15),
+                    y: (Math.random() - 0.5) * (Math.random() * 15)
+                };
+                particles.push(new Particle(player.x + player.width/2, player.y + player.height/2, radius, 'cyan', velocity));
+            }
+        }
+        
+        function drawStartScreen() {
+            ctx.fillStyle = 'white';
+            ctx.font = 'bold 50px "Helvetica Neue", "Arial", sans-serif';
+            ctx.textAlign = 'center';
+            ctx.shadowColor = 'cyan';
+            ctx.shadowBlur = 15;
+            ctx.fillText('VOID RUNNER', canvas.width / 2, canvas.height / 2 - 80);
+            
+            ctx.font = '20px "Helvetica Neue", "Arial", sans-serif';
+            ctx.fillText('Click or Press any key to Start', canvas.width / 2, canvas.height / 2 + 20);
+
+            ctx.font = '16px "Helvetica Neue", "Arial", sans-serif';
+            ctx.fillText('PC: Arrow Keys or WASD to Move', canvas.width / 2, canvas.height / 2 + 60);
+            ctx.fillText('Mobile: Tap Left/Right to Move Horizontally', canvas.width / 2, canvas.height / 2 + 90);
+            
+            ctx.shadowBlur = 0;
+        }
+
+        function drawGameOverScreen() {
+            ctx.fillStyle = 'white';
+            ctx.font = 'bold 60px "Helvetica Neue", "Arial", sans-serif';
+            ctx.textAlign = 'center';
+            ctx.shadowColor = 'magenta';
+            ctx.shadowBlur = 15;
+            ctx.fillText('GAME OVER', canvas.width / 2, canvas.height / 2 - 40);
+            
+            ctx.font = '30px "Helvetica Neue", "Arial", sans-serif';
+            ctx.fillText(`FINAL TIME: ${score}`, canvas.width / 2, canvas.height / 2 + 20);
+            
+            ctx.font = '20px "Helvetica Neue", "Arial", sans-serif';
+            ctx.fillText('Click or Press any key to Restart', canvas.width / 2, canvas.height / 2 + 70);
+            ctx.shadowBlur = 0;
+        }
+
+        // --- メインゲームループ ---
+        function gameLoop(timestamp) {
+            ctx.save();
+            applyScreenShake();
+
+            ctx.fillStyle = '#000';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+            backgroundLines.forEach(line => {
+                line.update();
+                line.draw();
+            });
+
+            switch (gameState) {
+                case 'waiting':
+                    drawStartScreen();
+                    break;
+                
+                case 'playing':
+                    score = ((Date.now() - startTime) / 1000).toFixed(2);
+                    updateDifficulty();
+                    player.update();
+                    player.draw();
+                    handleObstacles(timestamp);
+                    checkCollisions();
+                    
+                    ctx.fillStyle = 'white';
+                    ctx.font = '24px "Helvetica Neue", "Arial", sans-serif';
+                    ctx.textAlign = 'left';
+                    ctx.fillText(`TIME: ${score}`, 20, 40);
+                    break;
+
+                case 'over':
+                    drawGameOverScreen();
+                    break;
+            }
+
+            if (gameBrightness > 0 && gameState === 'playing') {
+                ctx.fillStyle = `rgba(255, 255, 255, ${gameBrightness})`;
+                ctx.fillRect(0, 0, canvas.width, canvas.height);
+            }
+            
+            particles.forEach((p, index) => {
+                if (p.alpha <= 0) particles.splice(index, 1);
+                else { p.update(); p.draw(); }
+            });
+
+            ctx.restore();
+            requestAnimationFrame(gameLoop);
+        }
+        
+        // --- イベントリスナー ---
+        
+        function handleKeyDown(e) {
+            if (gameState === 'playing') {
+                if (e.key === 'ArrowLeft' || e.key === 'a') input.left = true;
+                if (e.key === 'ArrowRight' || e.key === 'd') input.right = true;
+                if (e.key === 'ArrowUp' || e.key === 'w') input.up = true;
+                if (e.key === 'ArrowDown' || e.key === 's') input.down = true;
+            } else {
+                startGame();
+            }
+        }
+
+        function handleKeyUp(e) {
+            if (e.key === 'ArrowLeft' || e.key === 'a') input.left = false;
+            if (e.key === 'ArrowRight' || e.key === 'd') input.right = false;
+            if (e.key === 'ArrowUp' || e.key === 'w') input.up = false;
+            if (e.key === 'ArrowDown' || e.key === 's') input.down = false;
+        }
+        
+        function handleTouchStart(e) {
+            e.preventDefault();
+            if (gameState === 'playing') {
+                const touchX = e.touches[0].clientX;
+                if (touchX < canvas.width / 2) input.left = true;
+                else input.right = true;
+            } else {
+                startGame();
+            }
+        }
+
+        function handleTouchEnd(e) {
+            e.preventDefault();
+            input.left = false;
+            input.right = false;
+        }
+
+        function handleMouseClick() {
+            if (gameState !== 'playing') {
+                startGame();
+            }
+        }
+
+        window.addEventListener('keydown', handleKeyDown);
+        window.addEventListener('keyup', handleKeyUp);
+        canvas.addEventListener('touchstart', handleTouchStart);
+        canvas.addEventListener('touchend', handleTouchEnd);
+        window.addEventListener('click', handleMouseClick);
+        
+        window.addEventListener('resize', () => {
+            canvas.width = window.innerWidth;
+            canvas.height = window.innerHeight;
+            if (player) {
+                 player.x = Math.max(0, Math.min(canvas.width - player.width, player.x));
+                 player.y = Math.max(0, Math.min(canvas.height - player.height, player.y));
+            }
+        });
+
+        // --- ゲーム開始 ---
+        init();
+    </script>
+</body>
+</html>
